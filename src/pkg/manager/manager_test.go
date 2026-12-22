@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTestManager returns a Manager rooted at a fresh temporary directory.
@@ -15,6 +16,22 @@ func newTestManager(t *testing.T) *Manager {
 	// TestWatchTickRecordsHeartbeat flaked "directory not empty" on a loaded
 	// machine because the pass's goroutine ran after the test returned).
 	t.Cleanup(m.WaitForLogArchive)
+	// Log-writer helpers are detached processes that can outlive a test by
+	// the milliseconds they need to drain; wait briefly for them (registered
+	// after WaitForLogArchive so this runs first) before TempDir cleanup.
+	// The wait is bounded: a test that deliberately leaves a service running
+	// leaves its helper running too, by design, and must not hang cleanup.
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			m.WaitForLogWriters()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	})
 	return m
 }
 

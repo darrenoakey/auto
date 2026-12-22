@@ -67,6 +67,16 @@ var addressInUseMarkers = []string{
 type Manager struct {
 	root string
 
+	// logRotateMaxBytes overrides DefaultLogRotateMaxBytes when positive.
+	// Production never sets it; tests use it to exercise rollover at a few
+	// hundred bytes instead of generating a gigabyte.
+	logRotateMaxBytesOverride int64
+
+	// logWriters tracks detached log-writer helpers this Manager launched,
+	// so tests (and shutdown paths) can wait for their final drain instead
+	// of racing a helper that is still publishing its last segment.
+	logWriters sync.WaitGroup
+
 	// stopping is set before signal delivery reaches the busy watch loop.
 	// startMu drains already-started children through ownership recording.
 	stopping atomic.Bool

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -16,6 +17,18 @@ import (
 var helperBin string
 
 func TestMain(m *testing.M) {
+	// A spawn re-executes this binary as its detached log-writer helper;
+	// run that instead of the test suite (see logWriterHelperCommand).
+	if os.Getenv(internalLogWriterEnv) == "1" && len(os.Args) >= 4 && os.Args[1] == "_logwriter" {
+		maxBytes, err := strconv.ParseInt(os.Args[3], 10, 64)
+		if err != nil {
+			os.Exit(2)
+		}
+		if err := RunLogWriter(os.Stdin, os.Args[2], maxBytes); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	dir, err := os.MkdirTemp("", "auto-porthelper")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "porthelper tempdir: %v\n", err)

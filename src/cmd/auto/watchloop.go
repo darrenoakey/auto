@@ -13,6 +13,13 @@ import (
 // runWatch supervises until interrupted. Kernel-confirmed shutdown is handled
 // without exiting into launchd KeepAlive; SIGTERM also cleanly stops on bootout.
 func runWatch(m *manager.Manager) int {
+	// Route the daemon's own launchd-owned stdout/stderr through the same
+	// rotating log writer as managed services, so auto.log itself rolls and
+	// compresses at the same threshold. Failure leaves the launchd file in
+	// place: supervision must not die for its log plumbing.
+	if err := m.RedirectDaemonLog(); err != nil {
+		fmt.Fprintf(os.Stderr, "auto: daemon log rotation unavailable, keeping launchd log: %v\n", err)
+	}
 	disableAppNap()
 	sigCh, stopSignals := watchSignals(m)
 	defer stopSignals()

@@ -7,6 +7,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 
 	"auto/pkg/manager"
 )
@@ -31,6 +32,20 @@ func run(args []string) int {
 // dispatch routes a subcommand to its handler.
 func dispatch(m *manager.Manager, command string, args []string) int {
 	switch command {
+	case "_logwriter":
+		// Internal: detached rotating log writer for one managed log (see
+		// manager.RunLogWriter). Not a user command; never in usage.
+		if len(args) != 2 {
+			return 2
+		}
+		maxBytes, err := strconv.ParseInt(args[1], 10, 64)
+		if err != nil || maxBytes <= 0 {
+			return 2
+		}
+		if err := manager.RunLogWriter(os.Stdin, args[0], maxBytes); err != nil {
+			return 1
+		}
+		return 0
 	case "ps":
 		return cmdPs(m)
 	case "start", "stop", "restart", "remove", "show", "status":

@@ -212,11 +212,19 @@ func startOfLocalDay(t time.Time) time.Time {
 }
 
 // archiveLogFile writes path+".zip" containing the log, then removes the plain
-// log. If a good zip already exists, only the plain log is removed (recovery
-// from a previous partial run).
+// log. The raw log is removed only after the zip has been validated end to
+// end (entry name, decompression/CRC, exact byte count) and published under
+// its final name, so a corrupt or partial archive can never cost the only
+// copy of the records. If a validated zip already exists, only the plain log
+// is removed (recovery from a previous partial run); an unvalidated zip is
+// rebuilt, never trusted.
 func archiveLogFile(path string) error {
 	zipPath := path + ".zip"
-	if zipReady(zipPath) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if zipReady(zipPath) && validateLogZip(zipPath, filepath.Base(path), info.Size()) == nil {
 		return os.Remove(path)
 	}
 	if err := writeLogZipAtomic(path, zipPath); err != nil {
@@ -234,17 +242,30 @@ func zipReady(path string) bool {
 	return err == nil && info.Size() > 0
 }
 
-// writeLogZipAtomic builds the zip beside the log via a unique temp file and
-// renames into place so readers never see a truncated archive.
+// writeLogZipAtomic builds the zip beside the log via a unique temp file,
+// validates its integrity and exact byte count, fsyncs it, and only then
+// renames it into its final name, so readers never see a truncated or
+// corrupt archive and a failed build leaves no final-named zip behind.
 func writeLogZipAtomic(logPath, zipPath string) error {
+	info, err := os.Stat(logPath)
+	if err != nil {
+		return err
+	}
 	tempPath := fmt.Sprintf("%s.%d.tmp", zipPath, time.Now().UnixNano())
 	if err := writeLogZip(logPath, tempPath); err != nil {
 		_ = os.Remove(tempPath)
 		return err
 	}
+	if err := validateLogZip(tempPath, filepath.Base(logPath), info.Size()); err != nil {
+		_ = os.Remove(tempPath)
+		return fmt.Errorf("validating zip for %s: %w", logPath, err)
+	}
 	if err := os.Rename(tempPath, zipPath); err != nil {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("publishing zip: %w", err)
+	}
+	if err := syncFileAndDir(zipPath); err != nil {
+		return fmt.Errorf("syncing zip %s: %w", zipPath, err)
 	}
 	return nil
 }

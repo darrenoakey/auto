@@ -174,9 +174,22 @@ func (m *Manager) spawnOnce(name, wrapped, workdir string) (int, string, int64, 
 	}
 	logPath := m.dailyLogPath(name)
 	offset := fileSize(logPath)
-	logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return 0, "", 0, err
+	// The service writes into a pipe drained by a detached rotating log
+	// writer (see logrotate.go), so its log rolls at logRotateMaxBytes and
+	// closed segments are compressed while the service keeps running. If the
+	// writer cannot start, fall back to the pre-rotation direct file
+	// descriptor rather than refuse the spawn: an unrotated log loses no
+	// records, a refused start loses the service.
+	var logFile *os.File
+	writerEnd, writerErr := m.startLogWriter(logPath)
+	if writerErr == nil {
+		logFile = writerEnd
+	} else {
+		direct, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return 0, "", 0, err
+		}
+		logFile = direct
 	}
 	defer func() { _ = logFile.Close() }()
 	cmd := exec.Command("/bin/sh", "-c", wrapped)
