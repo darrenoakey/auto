@@ -42,8 +42,12 @@ func TestTwoWritersOnOneLogLoseNothing(t *testing.T) {
 	_, _ = io.WriteString(oldW, "old-after\n")
 	_ = oldW.Close()
 	_ = newW.Close()
-	<-done
-	<-done
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	text := allLogText(t, base)
 	for _, want := range []string{"old-before", "old-after"} {
 		if !strings.Contains(text, want) {
@@ -118,7 +122,9 @@ func TestWriterKeepsDrainingWhenLogCannotBeWritten(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	_ = w.Close()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	if got := strings.Count(allLogText(t, base), "b"); got != 300 {
 		t.Fatalf("log holds %d of 300 bytes written while rollover was failing", got)
 	}
@@ -166,7 +172,9 @@ func TestWriterReportsLostOutput(t *testing.T) {
 	}
 	_, _ = io.WriteString(w, "back\n")
 	_ = w.Close()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 	if text := allLogText(t, base); !strings.Contains(text, "5 bytes of log output were lost") || !strings.HasSuffix(text, "back\n") {
 		t.Fatalf("log = %q", text)
 	}
