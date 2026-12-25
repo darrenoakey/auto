@@ -178,7 +178,8 @@ func TestWatchTickDoesNotRewalkIdleLogTree(t *testing.T) {
 // conditions that must still trigger a pass, so rate-limiting cannot strand a
 // backlog or miss the day boundary where new logs become archivable.
 func TestLogArchiveDueRunsAgainOnBacklogDayRollAndInterval(t *testing.T) {
-	now := time.Now()
+	// Noon, so "half an interval ago" is the same day whenever this runs.
+	now := startOfLocalDay(time.Now()).Add(12 * time.Hour)
 	cases := []struct {
 		name     string
 		last     time.Time

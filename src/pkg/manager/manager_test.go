@@ -3,6 +3,7 @@ package manager
 import (
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -16,12 +17,15 @@ func newTestManager(t *testing.T) *Manager {
 	// TestWatchTickRecordsHeartbeat flaked "directory not empty" on a loaded
 	// machine because the pass's goroutine ran after the test returned).
 	t.Cleanup(m.WaitForLogArchive)
-	// Log-writer helpers are detached processes that can outlive a test by
-	// the milliseconds they need to drain; wait briefly for them (registered
-	// after WaitForLogArchive so this runs first) before TempDir cleanup.
-	// The wait is bounded: a test that deliberately leaves a service running
-	// leaves its helper running too, by design, and must not hang cleanup.
+	// Stop whatever the test left running, then let the detached log writers
+	// drain, before TempDir cleanup removes the logs under them. Bounded, so a
+	// service that escaped its process group cannot hang the suite.
 	t.Cleanup(func() {
+		for _, p := range m.loadStateFile().Processes {
+			if p.Pid != nil && isOurProcess(*p.Pid, p.StartTime) {
+				_ = syscall.Kill(-*p.Pid, syscall.SIGKILL)
+			}
+		}
 		done := make(chan struct{})
 		go func() {
 			m.WaitForLogWriters()
