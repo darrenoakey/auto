@@ -233,9 +233,9 @@ func (m *Manager) recordStarted(name string, pid int, logPath string) {
 		p.Pid = &pid
 		p.StartTime = &st
 		p.ExplicitlyStopped = false
-		if !maintenanceLive(p.Maintenance, nowUnix()) {
-			p.Maintenance = nil
-		}
+		// A recorded start ends the maintenance stop it resolves. Keeping a live
+		// lease here would refuse the next authorized stop until it expired.
+		p.Maintenance = nil
 		p.LogPath = logPath
 		p.StartingSince = nil // the pid is recorded; supervision may resume
 		// A newly recorded instance resolves any term-only hold: a successful

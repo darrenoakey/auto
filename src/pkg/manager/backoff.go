@@ -64,7 +64,12 @@ func (m *Manager) resetRestartAttempt(name string) {
 // its backoff window and may be restarted.
 func (m *Manager) shouldRestart(name string) bool {
 	if m.isExplicitlyStopped(name) {
-		return false
+		// Continue to honor deliberate holds with no known lease. A bounded
+		// protected lease is not an indefinite hold after its expiry.
+		p, ok := m.definition(name)
+		if !ok || !isProtected(name) || p.Maintenance == nil || maintenanceLive(p.Maintenance, nowUnix()) {
+			return false
+		}
 	}
 	if _, alive := m.processStatus(name); alive {
 		return false
