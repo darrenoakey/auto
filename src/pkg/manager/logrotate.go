@@ -2,11 +2,15 @@ package manager
 
 import (
 	"archive/zip"
+	"context"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,20 +22,26 @@ const (
 	// rolls to a new segment: exactly one decimal gigabyte.
 	DefaultLogRotateMaxBytes int64 = 1_000_000_000
 
-	// MaxLogCompressions bounds simultaneous segment compressions across every
-	// log writer on the host, so rotation cannot saturate disk or CPU.
+	// MaxLogCompressions bounds simultaneous log compressions across every
+	// writer helper and the watch daemon (see acquireCompressionSlot).
 	MaxLogCompressions = 2
 
-	// logCompressionQueueDepth bounds closed segments waiting for compression
-	// per log. A full queue back-pressures the writer (and therefore the
-	// service's pipe) instead of dropping records or piling up raw segments.
-	logCompressionQueueDepth = 4
+	// segmentRetryInterval spaces retries of a closed segment that could not
+	// be compressed yet: still open elsewhere, or a disk error.
+	segmentRetryInterval = time.Minute
+
+	// rotateRetryInterval spaces retries of a failed rollover. The log keeps
+	// growing meanwhile; no output is dropped for a failed rename.
+	rotateRetryInterval = 10 * time.Second
 
 	logWriterChunkBytes = 32 * 1024
 )
 
-// logCompressionSlots is the host-wide compression semaphore.
-var logCompressionSlots = make(chan struct{}, MaxLogCompressions)
+// errLogBusy means a log is still in use and must stay raw for now.
+var errLogBusy = errors.New("log is still in use")
+
+// segmentName matches the closed-segment names produced by segmentPath.
+var segmentName = regexp.MustCompile(`\.\d{8}T\d{6}\.\d{9}Z-\d+\.log$`)
 
 // compressClosedSegment is indirected only so tests can simulate compression
 // failure and prove the raw segment is retained.
@@ -45,236 +55,255 @@ func (m *Manager) logRotateMaxBytes() int64 {
 	return DefaultLogRotateMaxBytes
 }
 
-// segmentPath returns a unique closed-segment path beside basePath. The base
-// daily name is preserved as a prefix so segments sort and read naturally:
-// svc_2026-01-02.log -> svc_2026-01-02.20260102T030405.000000000Z-1.log
-func segmentPath(basePath string, seq int) string {
+// segmentPath returns an unused closed-segment path beside basePath, whose
+// name sorts by close time and is unique across writer processes:
+// svc_2026-01-02.log -> svc_2026-01-02.20260102T030405.000000000Z-<pid>.log
+func segmentPath(basePath string) string {
 	stem := strings.TrimSuffix(basePath, ".log")
-	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
-	candidate := fmt.Sprintf("%s.%s-%d.log", stem, stamp, seq)
 	for {
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+		candidate := fmt.Sprintf("%s.%s-%d.log", stem, stamp, os.Getpid())
+		_, rawErr := os.Lstat(candidate)
+		_, zipErr := os.Lstat(candidate + ".zip")
+		if rawErr != nil && zipErr != nil {
 			return candidate
 		}
-		if _, err := os.Stat(candidate + ".zip"); os.IsNotExist(err) {
-			return candidate
-		}
-		seq++
-		candidate = fmt.Sprintf("%s.%s-%d.log", stem, stamp, seq)
 	}
 }
 
-// closedSegmentPaths lists leftover closed segments for basePath, excluding the
-// live base file itself.
+// closedSegmentPaths lists the raw closed segments of basePath, oldest first.
 func closedSegmentPaths(basePath string) []string {
-	stem := strings.TrimSuffix(basePath, ".log")
-	matches, _ := filepath.Glob(stem + ".*.log")
-	out := matches[:0]
+	matches, _ := filepath.Glob(strings.TrimSuffix(basePath, ".log") + ".*.log")
+	var out []string
 	for _, match := range matches {
-		if match != basePath {
+		if segmentName.MatchString(match) {
 			out = append(out, match)
 		}
 	}
 	return out
 }
 
-// removeStaleZipTemps deletes incomplete zip temp files for basePath and its
-// segments. A temp is only renamed to its final .zip name after validation, so
-// any temp present when a writer (re)starts belongs to a dead writer and can
-// never become a valid archive; the raw segment beside it is retained and
-// recompressed by recoverClosedSegments.
-func removeStaleZipTemps(basePath string) {
-	dir := filepath.Dir(basePath)
-	base := filepath.Base(basePath)
-	stem := strings.TrimSuffix(base, ".log")
-	patterns := []string{
-		filepath.Join(dir, base+".zip.*.tmp"),
-		filepath.Join(dir, stem+".*.log.zip.*.tmp"),
-	}
-	for _, pattern := range patterns {
-		matches, _ := filepath.Glob(pattern)
-		for _, match := range matches {
-			_ = os.Remove(match)
-		}
-	}
-}
-
 // rotatingLogWriter writes one service's combined stdout/stderr stream to
-// basePath, rolling to a fresh base file whenever the current segment reaches
-// maxBytes. Writes are split at the threshold, so a segment never grows past
-// maxBytes because of a single large write (a pre-existing oversized base
-// adopted at startup is the one exception: it is rolled whole, never cut).
+// base, rolling to a fresh file whenever it reaches maxBytes.
+//
+// Several writers can share one base: an overlap restart runs two instances of
+// a service at once, and a restarted service can start before its previous
+// writer has drained. So every write happens under an flock on the file's
+// inode, after confirming base still names that inode. A writer whose file was
+// rolled by another writer reopens base instead of writing into a segment that
+// is about to be compressed and removed.
 type rotatingLogWriter struct {
-	base     string
-	maxBytes int64
-	file     *os.File
-	size     int64
-	seq      int
-	queue    chan string
-	done     chan struct{}
+	base        string
+	maxBytes    int64
+	file        *os.File
+	rotateAfter time.Time // no rollover attempt before this, after a failure
+	lost        int64     // bytes dropped since the last successful write
+	wake        chan struct{}
+	done        chan struct{}
 }
 
 // RunLogWriter copies r to basePath with size-based rollover until EOF, then
-// closes the final segment, drains pending compressions, and returns. It is
-// the entry point for the detached _logwriter helper process (see spawn.go)
-// and for the watch daemon's own log (see RedirectDaemonLog).
+// finishes pending compressions and returns. It is the entry point for the
+// detached _logwriter helper process (see startLogWriter).
+//
+// It never stops reading because of a log file error: the read end of the
+// service's stdout lives here, so returning early would kill the service with
+// SIGPIPE. Output that cannot be written is counted, and reported in the log
+// once writing works again.
 func RunLogWriter(r io.Reader, basePath string, maxBytes int64) error {
 	if maxBytes <= 0 {
 		maxBytes = DefaultLogRotateMaxBytes
 	}
-	if err := os.MkdirAll(filepath.Dir(basePath), 0o755); err != nil {
-		return err
-	}
-	removeStaleZipTemps(basePath)
 	w := &rotatingLogWriter{
 		base:     basePath,
 		maxBytes: maxBytes,
-		queue:    make(chan string, logCompressionQueueDepth),
+		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
+	// A log that is already oversized is rolled whole, never cut.
+	if err := w.acquire(); err == nil {
+		if w.size() >= w.maxBytes {
+			w.rotateLocked()
+		}
+		w.release()
+	}
 	go w.compressLoop()
-	// Recover segments a previous (crashed/killed) writer left behind before
-	// accepting new output, so they are compressed rather than forgotten.
-	for _, segment := range closedSegmentPaths(basePath) {
-		w.queue <- segment
-	}
-	if err := w.open(); err != nil {
-		close(w.queue)
-		<-w.done
-		return err
-	}
-	// An already-oversized log (e.g. one written before rotation existed, or
-	// by a service that has run since before this change) enters the new path
-	// whole at writer startup: it is closed, renamed and compressed as one
-	// segment, and the service continues into a fresh file. Nothing is
-	// truncated or unlinked from under a live writer, because the only writer
-	// of this file is this process and it has not accepted output yet.
-	if w.size >= w.maxBytes && w.size > 0 {
-		_ = w.rotate()
-	}
 	err := w.copyFrom(r)
-	closeErr := w.closeCurrent()
-	close(w.queue)
+	if w.file != nil {
+		_ = w.file.Close()
+	}
+	close(w.wake)
 	<-w.done
-	if err != nil {
-		return err
-	}
-	return closeErr
-}
-
-// compressLoop is the per-log compression worker: one at a time per log, and
-// bounded host-wide by logCompressionSlots.
-func (w *rotatingLogWriter) compressLoop() {
-	defer close(w.done)
-	for segment := range w.queue {
-		logCompressionSlots <- struct{}{}
-		// On failure the raw segment is left in place (archiveLogFile only
-		// removes it after a validated zip is published); the next writer
-		// startup or the daily archive pass retries it.
-		_ = compressClosedSegment(segment)
-		<-logCompressionSlots
-	}
-}
-
-// open opens (or reopens) the base file for appending and adopts its size.
-func (w *rotatingLogWriter) open() error {
-	file, err := os.OpenFile(w.base, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return err
-	}
-	w.file = file
-	w.size = info.Size()
-	return nil
-}
-
-// closeCurrent flushes and closes the current segment file.
-func (w *rotatingLogWriter) closeCurrent() error {
-	if w.file == nil {
-		return nil
-	}
-	err := w.file.Close()
-	w.file = nil
 	return err
 }
 
-// rotate closes the current segment first, renames it to its closed-segment
-// name, opens a fresh base file, and only then hands the closed segment to the
-// compression queue. The service's stream is never written to a file that is
-// being compressed, and no live file is unlinked or copy-truncated.
-func (w *rotatingLogWriter) rotate() error {
-	if err := w.closeCurrent(); err != nil {
-		return err
-	}
-	w.seq++
-	segment := segmentPath(w.base, w.seq)
-	if w.size > 0 {
-		if err := os.Rename(w.base, segment); err != nil {
-			// Reopen the original file and keep writing: overshooting the
-			// threshold is recoverable on the next write, losing the stream
-			// is not.
-			if openErr := w.open(); openErr != nil {
-				return openErr
-			}
-			return err
+// compressLoop compresses closed segments, starting with any left behind by an
+// earlier writer. The segments on disk are the queue, so a slow compression
+// never blocks the service's output.
+func (w *rotatingLogWriter) compressLoop() {
+	defer close(w.done)
+	for {
+		var retry <-chan time.Time
+		if !w.compressPending() {
+			retry = time.After(segmentRetryInterval)
 		}
-	} else {
-		segment = ""
+		select {
+		case _, open := <-w.wake:
+			if !open {
+				w.compressPending()
+				return
+			}
+		case <-retry:
+		}
 	}
-	if err := w.open(); err != nil {
-		return err
-	}
-	if segment != "" {
-		w.queue <- segment // bounded queue: back-pressure, never a drop
-	}
-	return nil
 }
 
-// writeAll writes p, splitting at the rollover threshold so no segment exceeds
-// maxBytes (given the segment started at or below it).
-func (w *rotatingLogWriter) writeAll(p []byte) error {
-	for len(p) > 0 {
-		if w.size >= w.maxBytes {
-			if err := w.rotate(); err != nil {
+// compressPending tries every closed segment once and reports whether none is
+// left. A segment that fails stays raw for a later writer or the daily pass.
+func (w *rotatingLogWriter) compressPending() bool {
+	clean := true
+	for _, segment := range closedSegmentPaths(w.base) {
+		if err := compressClosedSegment(segment); err != nil && !os.IsNotExist(err) {
+			clean = false
+		}
+	}
+	return clean
+}
+
+// acquire leaves w.file open on the inode base currently names, with its lock
+// held.
+func (w *rotatingLogWriter) acquire() error {
+	for {
+		if w.file == nil {
+			if err := os.MkdirAll(filepath.Dir(w.base), 0o755); err != nil {
 				return err
 			}
+			file, err := os.OpenFile(w.base, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			if err != nil {
+				return err
+			}
+			w.file = file
 		}
-		room := w.maxBytes - w.size
-		chunk := p
-		if int64(len(chunk)) > room {
-			chunk = chunk[:room]
+		// Check the name first: once base has moved on, the old inode may be
+		// locked for as long as its compression takes.
+		if !fileIsAt(w.file, w.base) {
+			w.drop()
+			continue
 		}
-		n, err := w.file.Write(chunk)
-		w.size += int64(n)
-		p = p[n:]
+		err := syscall.Flock(int(w.file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
+			time.Sleep(time.Millisecond)
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		// Roll promptly at the threshold, not on some later write: a
-		// service that goes quiet exactly at the limit must still have
-		// its full segment closed and compressed now.
-		if w.size >= w.maxBytes {
-			if err := w.rotate(); err != nil {
-				return err
-			}
+		if fileIsAt(w.file, w.base) {
+			return nil
 		}
+		w.drop()
 	}
-	return nil
 }
 
-// copyFrom pumps the service stream into the rotating file until EOF.
+// release unlocks the current file, keeping it open for the next write.
+func (w *rotatingLogWriter) release() {
+	if w.file != nil {
+		_ = syscall.Flock(int(w.file.Fd()), syscall.LOCK_UN)
+	}
+}
+
+// drop closes the current file, which also releases its lock.
+func (w *rotatingLogWriter) drop() {
+	_ = w.file.Close()
+	w.file = nil
+}
+
+// size returns the current file's size, including other writers' output.
+func (w *rotatingLogWriter) size() int64 {
+	info, err := w.file.Stat()
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// fileIsAt reports whether path still names the open file.
+func fileIsAt(file *os.File, path string) bool {
+	opened, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	named, err := os.Stat(path)
+	return err == nil && os.SameFile(opened, named)
+}
+
+// rotateLocked renames the locked current file to a closed segment, wakes the
+// compressor and leaves the lock held on a fresh file. If the rename fails the file stays current and grows past
+// the threshold until a later attempt succeeds.
+func (w *rotatingLogWriter) rotateLocked() bool {
+	if time.Now().Before(w.rotateAfter) {
+		return false
+	}
+	if err := os.Rename(w.base, segmentPath(w.base)); err != nil {
+		w.rotateAfter = time.Now().Add(rotateRetryInterval)
+		return false
+	}
+	w.drop()
+	_ = w.acquire() // recreate base now so readers always find it; a failure is retried by the next write
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// write appends p, splitting it at the threshold so one large write cannot
+// push a segment past maxBytes.
+func (w *rotatingLogWriter) write(p []byte) {
+	fresh := int64(len(p))
+	if w.lost > 0 {
+		note := fmt.Sprintf("[auto: %d bytes of log output were lost to log write errors]\n", w.lost)
+		p = append([]byte(note), p...)
+	}
+	for len(p) > 0 {
+		n, err := w.writeSome(p)
+		p = p[n:]
+		if err != nil {
+			w.lost += min(int64(len(p)), fresh)
+			return
+		}
+	}
+	w.lost = 0
+}
+
+// writeSome writes as much of p as fits in the current segment, rolling as
+// soon as the threshold is reached.
+func (w *rotatingLogWriter) writeSome(p []byte) (int, error) {
+	if err := w.acquire(); err != nil {
+		return 0, err
+	}
+	defer w.release()
+	room := w.maxBytes - w.size()
+	if room <= 0 {
+		if w.rotateLocked() {
+			return 0, nil
+		}
+		room = int64(len(p))
+	}
+	n, err := w.file.Write(p[:min(int64(len(p)), room)])
+	if err == nil && w.size() >= w.maxBytes {
+		w.rotateLocked()
+	}
+	return n, err
+}
+
+// copyFrom pumps the service stream into the log until EOF.
 func (w *rotatingLogWriter) copyFrom(r io.Reader) error {
 	buf := make([]byte, logWriterChunkBytes)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			if writeErr := w.writeAll(buf[:n]); writeErr != nil {
-				return writeErr
-			}
+			w.write(buf[:n])
 		}
 		if err == io.EOF {
 			return nil
@@ -283,6 +312,68 @@ func (w *rotatingLogWriter) copyFrom(r io.Reader) error {
 			return err
 		}
 	}
+}
+
+// acquireCompressionSlot blocks until this process holds one of the
+// MaxLogCompressions slots shared by all of this user's writers. The kernel
+// frees a slot if its holder dies.
+func acquireCompressionSlot() (func(), error) {
+	for {
+		for i := range MaxLogCompressions {
+			path := filepath.Join(os.TempDir(), fmt.Sprintf("auto-log-compress-%d.%d.lock", os.Getuid(), i))
+			slot, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				return nil, err
+			}
+			if syscall.Flock(int(slot.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+				return func() { _ = slot.Close() }, nil
+			}
+			_ = slot.Close()
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// openElsewhere reports whether another process has path open. A service
+// started before rotation existed holds its log file directly and knows
+// nothing of the writers' lock, so its file must not be removed. Any doubt
+// counts as open.
+func openElsewhere(path string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-t", "--", path)
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1 || len(exit.Stderr) > 0) {
+		return true // lsof exits 1 silently when nothing has the file open
+	}
+	for _, pid := range strings.Fields(string(out)) {
+		if pid != strconv.Itoa(os.Getpid()) {
+			return true
+		}
+	}
+	return false
+}
+
+// zipHoldsLog reports whether zipPath is a readable archive of exactly the
+// bytes in logPath.
+func zipHoldsLog(zipPath, logPath string) (bool, error) {
+	source, info, err := openLogSource(logPath)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = source.Close() }()
+	sum := crc32.NewIEEE()
+	if _, err := io.Copy(sum, source); err != nil {
+		return false, err
+	}
+	reader, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return false, nil
+	}
+	defer func() { _ = reader.Close() }()
+	return len(reader.File) == 1 && reader.File[0].CRC32 == sum.Sum32() &&
+		validateLogZip(zipPath, filepath.Base(logPath), info.Size()) == nil, nil
 }
 
 // validateLogZip proves an archive is readable end to end: exactly the
@@ -316,26 +407,14 @@ func validateLogZip(zipPath, entryName string, wantBytes int64) error {
 	return nil
 }
 
-// syncFileAndDir fsyncs a published file and its directory so the final zip
-// name is durable, not merely visible.
-func syncFileAndDir(path string) error {
+// syncPath fsyncs a file or directory.
+func syncPath(path string) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dir.Close() }()
-	return dir.Sync()
+	defer func() { _ = file.Close() }()
+	return file.Sync()
 }
 
 // internalLogWriterEnv marks a re-executed auto/test binary as a log-writer
@@ -358,55 +437,65 @@ func logWriterHelperCommand(logPath string, maxBytes int64) (*exec.Cmd, error) {
 }
 
 // startLogWriter launches a detached log-writer helper for logPath and
-// returns the pipe write end the service (or daemon) should write to. The
+// returns the pipe write end the service (or daemon) should write to, plus a
+// channel closed when the helper has finished and exited. The
 // helper lives in its own session, so it survives the spawning process — a
 // service keeps logging, rotating and compressing across a watch-daemon
 // restart, and finishes draining its pipe when the service exits.
-func (m *Manager) startLogWriter(logPath string) (*os.File, error) {
+func (m *Manager) startLogWriter(logPath string) (*os.File, <-chan struct{}, error) {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Create the base file up front so log readers and spawn-failure scans
 	// see it even before the helper's first write lands.
 	pre, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	_ = pre.Close()
 	readEnd, writeEnd, err := os.Pipe()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cmd, err := logWriterHelperCommand(logPath, m.logRotateMaxBytes())
 	if err != nil {
 		_ = readEnd.Close()
 		_ = writeEnd.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		_ = readEnd.Close()
 		_ = writeEnd.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = devNull.Close() }()
+	// Services inherit this pipe: a non-blocking one would fail their writes
+	// with EAGAIN whenever the writer falls behind.
+	if err := syscall.SetNonblock(int(writeEnd.Fd()), false); err != nil {
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+		return nil, nil, err
+	}
 	cmd.Stdin = readEnd
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	if err := cmd.Start(); err != nil {
 		_ = readEnd.Close()
 		_ = writeEnd.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	_ = readEnd.Close()
 	// Reap the helper when it exits (after its service's pipe reaches EOF and
 	// compression has drained) so it never lingers as a zombie.
+	exited := make(chan struct{})
 	m.logWriters.Add(1)
 	go func() {
 		defer m.logWriters.Done()
+		defer close(exited)
 		_ = cmd.Wait()
 	}()
-	return writeEnd, nil
+	return writeEnd, exited, nil
 }
 
 // WaitForLogWriters waits for every detached log-writer helper this Manager
@@ -424,7 +513,7 @@ func (m *Manager) WaitForLogWriters() {
 // threshold instead of growing one auto.log forever. Call once, before any
 // watch output, in the watch process only.
 func (m *Manager) RedirectDaemonLog() error {
-	writeEnd, err := m.startLogWriter(m.daemonLogPath())
+	writeEnd, _, err := m.startLogWriter(m.daemonLogPath())
 	if err != nil {
 		return err
 	}
@@ -434,10 +523,7 @@ func (m *Manager) RedirectDaemonLog() error {
 			return err
 		}
 	}
-	// Refresh the Go-level handles so fmt/os writes use the replaced fds.
-	os.Stdout = os.NewFile(uintptr(1), "stdout")
-	os.Stderr = os.NewFile(uintptr(2), "stderr")
-	// writeEnd stays open for the life of the daemon: it is the write side
-	// keeping the helper's pipe fed (now also fds 1 and 2).
-	return nil
+	// os.Stdout and os.Stderr keep using fds 1 and 2. Do not replace them:
+	// collecting the old handles would close the descriptors.
+	return writeEnd.Close()
 }

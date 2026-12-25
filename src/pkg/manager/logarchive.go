@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -211,24 +212,57 @@ func startOfLocalDay(t time.Time) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
 }
 
-// archiveLogFile writes path+".zip" containing the log, then removes the plain
-// log. The raw log is removed only after the zip has been validated end to
-// end (entry name, decompression/CRC, exact byte count) and published under
-// its final name, so a corrupt or partial archive can never cost the only
-// copy of the records. If a validated zip already exists, only the plain log
-// is removed (recovery from a previous partial run); an unvalidated zip is
-// rebuilt, never trusted.
+// archiveLogFile compresses a finished log to path+".zip" and removes the raw
+// file, but only once a validated archive of exactly those bytes is on disk.
+// It holds the log's writer lock throughout, so a writer cannot append to a
+// file that is about to be removed, and returns errLogBusy if a writer, another
+// compressor or (for a rolled segment) any other process still has it.
 func archiveLogFile(path string) error {
-	zipPath := path + ".zip"
-	info, err := os.Stat(path)
+	release, err := acquireCompressionSlot()
 	if err != nil {
 		return err
 	}
-	if zipReady(zipPath) && validateLogZip(zipPath, filepath.Base(path), info.Size()) == nil {
-		return os.Remove(path)
+	defer release()
+	source, info, err := openLogSource(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = source.Close() }()
+	if err := syscall.Flock(int(source.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return errLogBusy
+	}
+	if !fileIsAt(source, path) {
+		return os.ErrNotExist
+	}
+	if segmentName.MatchString(path) && openElsewhere(path) {
+		return errLogBusy
+	}
+	// Holding the lock means any temp here belongs to a dead compressor.
+	stale, _ := filepath.Glob(path + ".zip.*.tmp")
+	for _, temp := range stale {
+		_ = os.Remove(temp)
+	}
+	zipPath := path + ".zip"
+	if zipReady(zipPath) {
+		same, err := zipHoldsLog(zipPath, path)
+		if err != nil {
+			return err
+		}
+		if same {
+			return os.Remove(path)
+		}
+		// A good archive of different output, such as a day already archived
+		// before the service logged again, is kept beside the new one.
+		if archive, err := zip.OpenReader(zipPath); err == nil {
+			_ = archive.Close()
+			zipPath = segmentPath(path) + ".zip"
+		}
 	}
 	if err := writeLogZipAtomic(path, zipPath); err != nil {
 		return err
+	}
+	if now, err := source.Stat(); err != nil || now.Size() != info.Size() {
+		return errLogBusy
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("removing archived log: %w", err)
@@ -260,12 +294,16 @@ func writeLogZipAtomic(logPath, zipPath string) error {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("validating zip for %s: %w", logPath, err)
 	}
+	if err := syncPath(tempPath); err != nil {
+		_ = os.Remove(tempPath)
+		return fmt.Errorf("syncing zip %s: %w", tempPath, err)
+	}
 	if err := os.Rename(tempPath, zipPath); err != nil {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("publishing zip: %w", err)
 	}
-	if err := syncFileAndDir(zipPath); err != nil {
-		return fmt.Errorf("syncing zip %s: %w", zipPath, err)
+	if err := syncPath(filepath.Dir(zipPath)); err != nil {
+		return fmt.Errorf("syncing directory of %s: %w", zipPath, err)
 	}
 	return nil
 }

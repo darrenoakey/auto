@@ -7,8 +7,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -402,25 +404,25 @@ func TestArchiveSkipsDaemonOwnLog(t *testing.T) {
 func TestArchiveOldLogsKeepsALogALiveServiceIsStillWriting(t *testing.T) {
 	m := newTestManager(t)
 	mustAdd(t, m, "longlived", "/bin/sh -c 'while true; do echo tick; sleep 0.1; done'", nil)
-	if _, err := m.StartProcess("longlived"); err != nil {
+	// The service was spawned "yesterday": its writer was opened on a log that
+	// carries that date, as on a real host after midnight. (Renaming today's
+	// log would not simulate this: a writer reopens a name that has moved.)
+	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	dated := strings.Replace(m.dailyLogPath("longlived"), time.Now().Format("2006-01-02"), yesterday, 1)
+	stdout, _, err := m.startLogWriter(dated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := exec.Command("/bin/sh", "-c", "while true; do echo tick; sleep 0.1; done")
+	service.Stdout, service.Stderr = stdout, stdout
+	service.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := service.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	_ = stdout.Close()
+	go func() { _ = service.Wait() }()
+	m.recordStarted("longlived", service.Process.Pid, dated)
 	t.Cleanup(func() { _ = m.StopProcess("longlived", true) })
-	held := m.loadStateFile().Processes["longlived"].LogPath
-	if held == "" {
-		t.Fatal("started service recorded no log path")
-	}
-	// The service was spawned "yesterday": its held log carries that date, as
-	// it does on a real host after midnight.
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
-	dated := strings.Replace(held, time.Now().Format("2006-01-02"), yesterday, 1)
-	if err := os.MkdirAll(filepath.Dir(dated), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(held, dated); err != nil {
-		t.Fatal(err)
-	}
-	m.mutateProcess("longlived", func(p *Process) { p.LogPath = dated })
 	other := writeNamedLog(t, m, "finished", yesterday, "done\n")
 
 	if got := m.archiveOldLogs(0); got != 1 {

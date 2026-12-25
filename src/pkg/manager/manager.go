@@ -41,6 +41,8 @@ const (
 	SpawnRetryBaseDelay = 500 * time.Millisecond
 	// SpawnVerifyDelay is the grace period to confirm a child survived its exec.
 	SpawnVerifyDelay = 400 * time.Millisecond
+	// LogDrainWait bounds the wait for a dead child's output to reach its log.
+	LogDrainWait = 5 * time.Second
 )
 
 // transientExecMarkers are substrings written to a child's log when its execve

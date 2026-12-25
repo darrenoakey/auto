@@ -183,7 +183,7 @@ func cmdLog(m *manager.Manager, p *parsedArgs) int {
 		return 0
 	}
 	if p.bools["tail"] {
-		c := exec.Command("tail", "-f", logPath)
+		c := exec.Command("tail", "-F", logPath) // follow across rollover
 		c.Stdout, c.Stderr = os.Stdout, os.Stderr
 		_ = c.Run()
 		return 0

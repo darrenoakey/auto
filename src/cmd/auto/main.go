@@ -7,7 +7,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 
 	"auto/pkg/manager"
 )
@@ -42,6 +44,9 @@ func dispatch(m *manager.Manager, command string, args []string) int {
 		if err != nil || maxBytes <= 0 {
 			return 2
 		}
+		// Outlive the service through shutdown: exiting on a broadcast signal
+		// would break its stdout. The writer ends when the pipe closes.
+		signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 		if err := manager.RunLogWriter(os.Stdin, args[0], maxBytes); err != nil {
 			return 1
 		}

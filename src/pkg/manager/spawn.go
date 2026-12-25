@@ -181,7 +181,7 @@ func (m *Manager) spawnOnce(name, wrapped, workdir string) (int, string, int64, 
 	// descriptor rather than refuse the spawn: an unrotated log loses no
 	// records, a refused start loses the service.
 	var logFile *os.File
-	writerEnd, writerErr := m.startLogWriter(logPath)
+	writerEnd, writerExited, writerErr := m.startLogWriter(logPath)
 	if writerErr == nil {
 		logFile = writerEnd
 	} else {
@@ -217,6 +217,15 @@ func (m *Manager) spawnOnce(name, wrapped, workdir string) (int, string, int64, 
 	deadline := time.Now().Add(SpawnVerifyDelay)
 	for time.Now().Before(deadline) {
 		if !childStillRunning(pid) {
+			// Callers read the log to learn why it died, so let the writer
+			// finish first. Bounded: it may have an old segment to compress.
+			_ = logFile.Close()
+			if writerErr == nil {
+				select {
+				case <-writerExited:
+				case <-time.After(LogDrainWait):
+				}
+			}
 			return pid, logPath, offset, nil
 		}
 		time.Sleep(10 * time.Millisecond)
