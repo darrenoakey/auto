@@ -2,12 +2,18 @@ package manager
 
 import (
 	"archive/zip"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,6 +31,9 @@ const (
 	// pass that finds a backlog is repeated immediately; an idle one waits for
 	// the day to roll or this interval to elapse, whichever comes first.
 	LogArchiveInterval = time.Hour
+
+	// logScanBatch bounds how many paths one lsof run is given.
+	logScanBatch = 200
 )
 
 // maybeArchiveOldLogs zips previous-day (and older) process logs in the
@@ -91,13 +100,12 @@ func (m *Manager) WaitForLogArchive() {
 // archiveOldLogs zips up to limit eligible .log files under the log tree.
 // limit <= 0 means no budget (archive every eligible file). Returns how many
 // files were archived. Safe to call concurrently with process supervision:
-// today's active daily log is skipped by date, and a dated log that a live
-// managed process is still writing through is never archived (see
-// liveLogPaths).
+// today's active daily log is skipped by date, and a log that any process still
+// has open is never archived (see liveLogPaths and closedLogs).
 func (m *Manager) archiveOldLogs(limit int) int {
 	today := startOfLocalDay(time.Now())
 	held := m.liveLogPaths()
-	archived := 0
+	var old []string
 	// Inspect the log tree WITHOUT creating it: logDir() is a creating getter
 	// (spawn paths rely on that), but this pass runs in a background goroutine
 	// that can easily outlive the test (or daemon shutdown) that triggered it,
@@ -112,9 +120,6 @@ func (m *Manager) archiveOldLogs(limit int) int {
 		if walkErr != nil || entry.IsDir() {
 			return nil
 		}
-		if limit > 0 && archived >= limit {
-			return fs.SkipAll
-		}
 		if !isPlainLogFile(path, entry) {
 			return nil
 		}
@@ -124,14 +129,71 @@ func (m *Manager) archiveOldLogs(limit int) int {
 		if !shouldArchiveLog(path, today) {
 			return nil
 		}
-		if err := archiveLogFile(path); err != nil {
-			fmt.Printf("Failed to archive log %s: %v\n", path, err)
-			return nil
-		}
-		archived++
+		old = append(old, path)
 		return nil
 	})
+	archived := 0
+	for batch := range slices.Chunk(old, logScanBatch) {
+		closed, err := closedLogs(batch)
+		if err != nil {
+			fmt.Printf("Cannot tell which old logs are in use, so none are archived: %v\n", err)
+			return archived
+		}
+		for _, path := range closed {
+			if limit > 0 && archived >= limit {
+				return archived
+			}
+			if err := archiveLogFile(path); err != nil {
+				fmt.Printf("Failed to archive log %s: %v\n", path, err)
+				continue
+			}
+			archived++
+		}
+	}
 	return archived
+}
+
+// closedLogs returns the paths that no process has open. A log can be in use
+// without being any service's recorded log: after an overlap restart the old
+// instance keeps writing to it, and a child can outlive its service. Archiving
+// it then would delete everything written afterwards. A log that is skipped is
+// archived by a later pass.
+//
+// Without root, lsof cannot see files held only by another user's processes.
+func closedLogs(paths []string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", append([]string{"-nP", "-F", "i", "--"}, paths...)...)
+	out, err := cmd.Output()
+	// lsof exits 1 and prints no error when any of the files is not open.
+	var exit *exec.ExitError
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1 || len(exit.Stderr) > 0) {
+		if exit != nil && len(exit.Stderr) > 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+		}
+		return nil, fmt.Errorf("lsof: %w", err)
+	}
+	open := map[string]bool{}
+	for _, field := range strings.Fields(string(out)) {
+		if inode, ok := strings.CutPrefix(field, "i"); ok {
+			open[inode] = true
+		}
+	}
+	var closed []string
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil, fmt.Errorf("no inode for %s", path)
+		}
+		if !open[strconv.FormatUint(stat.Ino, 10)] {
+			closed = append(closed, path)
+		}
+	}
+	return closed, nil
 }
 
 // liveLogPaths is the set of log files still open as the stdout/stderr of a
