@@ -45,7 +45,7 @@ var segmentName = regexp.MustCompile(`\.\d{8}T\d{6}\.\d{9}Z-\d+\.log$`)
 
 // compressClosedSegment is indirected only so tests can simulate compression
 // failure and prove the raw segment is retained.
-var compressClosedSegment = archiveLogFile
+var compressClosedSegment = archiveSegment
 
 // logRotateMaxBytes returns the configured rollover threshold for this manager.
 func (m *Manager) logRotateMaxBytes() int64 {
@@ -334,25 +334,42 @@ func acquireCompressionSlot() (func(), error) {
 	}
 }
 
-// openElsewhere reports whether another process has path open. A service
-// started before rotation existed holds its log file directly and knows
-// nothing of the writers' lock, so its file must not be removed. Any doubt
-// counts as open.
-func openElsewhere(path string) bool {
+// notOpenElsewhere returns the paths no other process has open. A service
+// started before rotation existed holds its log file directly and knows nothing
+// of the writers' lock, so its file must not be removed. Any doubt counts as
+// open. All paths share one lsof run, which costs about as much as one path.
+func notOpenElsewhere(paths ...string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", "-t", "--", path)
+	cmd := exec.CommandContext(ctx, "/usr/sbin/lsof", append([]string{"-F", "pi", "--"}, paths...)...)
 	out, err := cmd.Output()
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1 || len(exit.Stderr) > 0) {
-		return true // lsof exits 1 silently when nothing has the file open
+		return nil // lsof exits 1 silently when any of the files is not open
 	}
-	for _, pid := range strings.Fields(string(out)) {
-		if pid != strconv.Itoa(os.Getpid()) {
-			return true
+	open, pid := map[string]bool{}, ""
+	for _, field := range strings.Fields(string(out)) {
+		switch {
+		case field[0] == 'p':
+			pid = field[1:]
+		case field[0] == 'i' && pid != strconv.Itoa(os.Getpid()):
+			open[field[1:]] = true
 		}
 	}
-	return false
+	var free []string
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok && !open[strconv.FormatUint(stat.Ino, 10)] {
+			free = append(free, path)
+		}
+	}
+	return free
 }
 
 // zipHoldsLog reports whether zipPath is a readable archive of exactly the

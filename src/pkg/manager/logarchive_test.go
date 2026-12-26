@@ -138,7 +138,8 @@ func TestWatchTickArchivesOldLogs(t *testing.T) {
 	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
 	oldPath := writeNamedLog(t, m, "svc", yesterday, "tick-body\n")
 	m.WatchTick()
-	deadline := time.Now().Add(2 * time.Second)
+	// The pass scans every process for open logs, which takes seconds under load.
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(oldPath); os.IsNotExist(err) {
 			assertZipContains(t, oldPath+".zip", filepath.Base(oldPath), "tick-body\n")

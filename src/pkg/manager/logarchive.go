@@ -2,11 +2,13 @@ package manager
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +28,9 @@ const (
 	// pass that finds a backlog is repeated immediately; an idle one waits for
 	// the day to roll or this interval to elapse, whichever comes first.
 	LogArchiveInterval = time.Hour
+
+	// logCheckBatch bounds the arguments of one lsof run.
+	logCheckBatch = 200
 )
 
 // maybeArchiveOldLogs zips previous-day (and older) process logs in the
@@ -98,7 +103,7 @@ func (m *Manager) WaitForLogArchive() {
 func (m *Manager) archiveOldLogs(limit int) int {
 	today := startOfLocalDay(time.Now())
 	held := m.liveLogPaths()
-	archived := 0
+	var old []string
 	// Inspect the log tree WITHOUT creating it: logDir() is a creating getter
 	// (spawn paths rely on that), but this pass runs in a background goroutine
 	// that can easily outlive the test (or daemon shutdown) that triggered it,
@@ -113,9 +118,6 @@ func (m *Manager) archiveOldLogs(limit int) int {
 		if walkErr != nil || entry.IsDir() {
 			return nil
 		}
-		if limit > 0 && archived >= limit {
-			return fs.SkipAll
-		}
 		if !isPlainLogFile(path, entry) {
 			return nil
 		}
@@ -125,13 +127,27 @@ func (m *Manager) archiveOldLogs(limit int) int {
 		if !shouldArchiveLog(path, today) {
 			return nil
 		}
-		if err := archiveLogFile(path); err != nil {
-			fmt.Printf("Failed to archive log %s: %v\n", path, err)
-			return nil
-		}
-		archived++
+		old = append(old, path)
 		return nil
 	})
+	// A log can be in use without being any service's recorded log: after an
+	// overlap restart the old instance keeps writing to it until it ends, and a
+	// child can outlive its service. A later pass archives those.
+	archived := 0
+	for batch := range slices.Chunk(old, logCheckBatch) {
+		for _, path := range notOpenElsewhere(batch...) {
+			if limit > 0 && archived >= limit {
+				return archived
+			}
+			if err := archiveLogFile(path); errors.Is(err, errLogBusy) {
+				continue
+			} else if err != nil {
+				fmt.Printf("Failed to archive log %s: %v\n", path, err)
+				continue
+			}
+			archived++
+		}
+	}
 	return archived
 }
 
@@ -212,11 +228,23 @@ func startOfLocalDay(t time.Time) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
 }
 
+// archiveSegment archives a rolled segment unless a process still has it open.
+func archiveSegment(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if len(notOpenElsewhere(path)) == 0 {
+		return errLogBusy
+	}
+	return archiveLogFile(path)
+}
+
 // archiveLogFile compresses a finished log to path+".zip" and removes the raw
 // file, but only once a validated archive of exactly those bytes is on disk.
 // It holds the log's writer lock throughout, so a writer cannot append to a
-// file that is about to be removed, and returns errLogBusy if a writer, another
-// compressor or (for a rolled segment) any other process still has it.
+// file that is about to be removed, and returns errLogBusy if a writer or another
+// compressor has that lock. The caller must first have found the file closed (see
+// notOpenElsewhere): processes without a writer do not take the lock.
 func archiveLogFile(path string) error {
 	release, err := acquireCompressionSlot()
 	if err != nil {
@@ -233,9 +261,6 @@ func archiveLogFile(path string) error {
 	}
 	if !fileIsAt(source, path) {
 		return os.ErrNotExist
-	}
-	if segmentName.MatchString(path) && openElsewhere(path) {
-		return errLogBusy
 	}
 	// Holding the lock means any temp here belongs to a dead compressor.
 	stale, _ := filepath.Glob(path + ".zip.*.tmp")
