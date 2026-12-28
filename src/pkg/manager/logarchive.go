@@ -25,11 +25,26 @@ const (
 	// pass that finds a backlog is repeated immediately; an idle one waits for
 	// the day to roll or this interval to elapse, whichever comes first.
 	LogArchiveInterval = time.Hour
+
+	// LogArchiveRetention is how long a zipped log archive (.log.zip) is kept
+	// before it is deleted. Owner direction 2026-12-28: "any logs older than 1
+	// week can go". Only dated archives are expired, never a plain .log a live
+	// process may still be writing, and never an archive whose date cannot be
+	// parsed (unknown age is kept, not guessed).
+	LogArchiveRetention = 7 * 24 * time.Hour
+
+	// MaxLogExpiryPerWalk bounds how many expired archives one pass may remove,
+	// mirroring MaxLogArchivesPerWatchTick so a large backlog cannot stall the
+	// watch loop.
+	MaxLogExpiryPerWalk = 40
 )
 
 // maybeArchiveOldLogs zips previous-day (and older) process logs in the
 // background at most once at a time, and only when a pass is actually due
 // (see logArchiveDueLocked). Today's live daily log is never touched.
+// After zipping, the same pass expires the zipped archives themselves once
+// they are older than LogArchiveRetention, so the log tree holds at most a
+// rolling week of history plus today.
 func (m *Manager) maybeArchiveOldLogs() {
 	m.logArchiveMu.Lock()
 	if m.logArchiveBusy || !m.logArchiveDueLocked(time.Now()) {
@@ -98,6 +113,7 @@ func (m *Manager) archiveOldLogs(limit int) int {
 	today := startOfLocalDay(time.Now())
 	held := m.liveLogPaths()
 	archived := 0
+	expired := 0
 	// Inspect the log tree WITHOUT creating it: logDir() is a creating getter
 	// (spawn paths rely on that), but this pass runs in a background goroutine
 	// that can easily outlive the test (or daemon shutdown) that triggered it,
@@ -116,6 +132,16 @@ func (m *Manager) archiveOldLogs(limit int) int {
 			return fs.SkipAll
 		}
 		if !isPlainLogFile(path, entry) {
+			// A zipped archive: expire it once it is older than the retention
+			// window. Archives are only ever produced by this pass from an
+			// already-closed dated log, so no live writer can hold one open.
+			if expired < MaxLogExpiryPerWalk && isExpiredLogArchive(path, entry, today) {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					fmt.Printf("Failed to expire log archive %s: %v\n", path, err)
+				} else {
+					expired++
+				}
+			}
 			return nil
 		}
 		if path == m.daemonLogPath() || held[path] {
@@ -129,6 +155,19 @@ func (m *Manager) archiveOldLogs(limit int) int {
 			return nil
 		}
 		archived++
+		// A log that is already past the retention window when it is
+		// archived has no useful life as an archive: expire it in the same
+		// step rather than leaving a .log.zip the walk has already passed
+		// for the next pass. This keeps the boundary exact.
+		if expired < MaxLogExpiryPerWalk {
+			if info, err := os.Stat(path + ".zip"); err == nil && isExpiredLogArchive(path+".zip", fileInfoDirEntry{info}, today) {
+				if err := os.Remove(path + ".zip"); err != nil && !os.IsNotExist(err) {
+					fmt.Printf("Failed to expire log archive %s: %v\n", path+".zip", err)
+				} else {
+					expired++
+				}
+			}
+		}
 		return nil
 	})
 	return archived
@@ -173,6 +212,31 @@ func isPlainLogFile(path string, entry fs.DirEntry) bool {
 	}
 	name := entry.Name()
 	return strings.HasSuffix(name, ".log") && !strings.HasSuffix(name, ".log.zip")
+}
+
+// fileInfoDirEntry adapts an os.FileInfo to fs.DirEntry for the archive
+// predicates, which only consult Type() and Name().
+type fileInfoDirEntry struct{ info os.FileInfo }
+
+func (d fileInfoDirEntry) Name() string               { return d.info.Name() }
+func (d fileInfoDirEntry) IsDir() bool                { return d.info.IsDir() }
+func (d fileInfoDirEntry) Type() fs.FileMode          { return d.info.Mode().Type() }
+func (d fileInfoDirEntry) Info() (os.FileInfo, error) { return d.info, nil }
+
+// isExpiredLogArchive reports whether entry is a dated .log.zip whose day is
+// older than the retention window measured from today. An archive with no
+// parseable date is never expired: unknown age is kept, not guessed. The
+// daemon's own log is a plain .log (not a zip) so it can never reach here.
+func isExpiredLogArchive(path string, entry fs.DirEntry, today time.Time) bool {
+	if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".log.zip") {
+		return false
+	}
+	day, ok := parseDailyLogDate(strings.TrimSuffix(entry.Name(), ".zip"))
+	if !ok {
+		return false
+	}
+	cutoff := today.Add(-LogArchiveRetention)
+	return day.Before(cutoff)
 }
 
 // shouldArchiveLog reports whether path is safe to zip: daily-named logs whose

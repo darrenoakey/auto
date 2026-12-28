@@ -448,3 +448,87 @@ func TestArchiveOldLogsKeepsALogALiveServiceIsStillWriting(t *testing.T) {
 		t.Fatalf("released log should be archived, stat err=%v", err)
 	}
 }
+
+// TestLogArchiveRetentionIsExactlySevenDays pins the owner-directed retention
+// window (2026-12-28: "any logs older than 1 week can go").
+func TestLogArchiveRetentionIsExactlySevenDays(t *testing.T) {
+	if LogArchiveRetention != 7*24*time.Hour {
+		t.Fatalf("LogArchiveRetention = %s, want exactly 7 days", LogArchiveRetention)
+	}
+}
+
+// TestArchiveOldLogsExpiresArchivesOlderThanSevenDays proves the exact boundary
+// with synthetic fixtures: a 7d+1 archive is deleted, a 7d-1 archive survives,
+// and recent archives (yesterday) are untouched. Archives are produced by the
+// real archive pass from dated logs, so the test exercises the real path.
+func TestArchiveOldLogsExpiresArchivesOlderThanSevenDays(t *testing.T) {
+	m := newTestManager(t)
+	day := func(n int) string { return time.Now().AddDate(0, 0, -n).Format("2006-01-02") }
+	// Plain dated logs the pass will zip into archives on the first run.
+	expirePath := writeNamedLog(t, m, "svc", day(8), "gone\n")
+	keepPath := writeNamedLog(t, m, "svc", day(6), "kept\n")
+	recentPath := writeNamedLog(t, m, "svc", day(1), "recent\n")
+
+	// First pass archives all three; none is older than 7 days AS AN ARCHIVE
+	// yet only by date, so the 8-day-old one must already be expired in the
+	// same walk, while the 6-day and 1-day ones remain as .zip.
+	m.archiveOldLogs(0)
+	if _, err := os.Stat(expirePath + ".zip"); !os.IsNotExist(err) {
+		t.Fatalf("8-day-old archive should be expired, stat err=%v", err)
+	}
+	for _, p := range []string{keepPath + ".zip", recentPath + ".zip"} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("archive within the window must remain: %s: %v", p, err)
+		}
+	}
+	// Idempotent: a second pass changes nothing and does not fail.
+	m.archiveOldLogs(0)
+	if _, err := os.Stat(keepPath + ".zip"); err != nil {
+		t.Fatalf("second pass removed a within-window archive: %v", err)
+	}
+}
+
+// TestArchiveOldLogsNeverExpiresAnUndatedArchive proves unknown age is kept,
+// not guessed: a .log.zip with no parseable date survives every pass.
+func TestArchiveOldLogsNeverExpiresAnUndatedArchive(t *testing.T) {
+	m := newTestManager(t)
+	dir := filepath.Join(m.root, "output", "logs", "svc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	undated := filepath.Join(dir, "notes.log.zip")
+	if err := os.WriteFile(undated, []byte("zip"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Backdate it far past the window so an mtime-based guess would remove it.
+	old := time.Now().AddDate(0, 0, -400)
+	if err := os.Chtimes(undated, old, old); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	m.archiveOldLogs(0)
+	if _, err := os.Stat(undated); err != nil {
+		t.Fatalf("undated archive must be kept regardless of mtime: %v", err)
+	}
+}
+
+// TestArchiveOldLogsKeepsLiveWriterLog proves the live-writer guard still holds
+// when expiry is active: a dated log a live managed process is writing through
+// is neither archived nor expired.
+func TestArchiveOldLogsKeepsLiveWriterLog(t *testing.T) {
+	m := newTestManager(t)
+	old := time.Now().AddDate(0, 0, -10).Format("2006-01-02")
+	livePath := writeNamedLog(t, m, "svc", old, "still writing\n")
+	// Register it as the log of a live managed process (our own PID), so
+	// liveLogPaths must treat it as held open and never archive or expire it.
+	started := processStartTime(os.Getpid())
+	m.saveStateFile(&stateFile{Processes: map[string]*Process{
+		"svc": {LogPath: livePath, Pid: intPtr(os.Getpid()), StartTime: &started},
+	}})
+	m.archiveOldLogs(0)
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatalf("live writer's log was removed: %v", err)
+	}
+	if _, err := os.Stat(livePath + ".zip"); !os.IsNotExist(err) {
+		t.Fatalf("live writer's log must not be archived either")
+	}
+}
