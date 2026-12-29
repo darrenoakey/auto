@@ -223,9 +223,11 @@ func (d fileInfoDirEntry) IsDir() bool                { return d.info.IsDir() }
 func (d fileInfoDirEntry) Type() fs.FileMode          { return d.info.Mode().Type() }
 func (d fileInfoDirEntry) Info() (os.FileInfo, error) { return d.info, nil }
 
-// isExpiredLogArchive reports whether entry is a dated .log.zip whose day is
-// older than the retention window measured from today. An archive with no
-// parseable date is never expired: unknown age is kept, not guessed. The
+// isExpiredLogArchive reports whether entry is a dated .log.zip whose last line
+// is older than the retention window measured from today. The date in the name is
+// only the day the service started: a service that ran for weeks has recent lines
+// under an old date. An archive with no parseable date, or whose last write
+// cannot be read, is never expired: unknown age is kept, not guessed. The
 // daemon's own log is a plain .log (not a zip) so it can never reach here.
 func isExpiredLogArchive(path string, entry fs.DirEntry, today time.Time) bool {
 	if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".log.zip") {
@@ -236,7 +238,25 @@ func isExpiredLogArchive(path string, entry fs.DirEntry, today time.Time) bool {
 		return false
 	}
 	cutoff := today.Add(-LogArchiveRetention)
-	return day.Before(cutoff)
+	if !day.Before(cutoff) {
+		return false
+	}
+	last, err := archivedLogLastWrite(path)
+	return err == nil && startOfLocalDay(last).Before(cutoff)
+}
+
+// archivedLogLastWrite returns when the log inside an archive was last written,
+// which copyLogIntoZip records from the raw file.
+func archivedLogLastWrite(zipPath string) (time.Time, error) {
+	reader, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = reader.Close() }()
+	if len(reader.File) != 1 || reader.File[0].Modified.Year() < 2000 {
+		return time.Time{}, fmt.Errorf("%s does not record when its log was last written", zipPath)
+	}
+	return reader.File[0].Modified, nil
 }
 
 // shouldArchiveLog reports whether path is safe to zip: daily-named logs whose

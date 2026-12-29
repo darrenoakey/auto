@@ -291,7 +291,57 @@ func writeNamedLog(t *testing.T, m *Manager, name, day, body string) string {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	// A log from an earlier day was last written that day, not just now.
+	if date, err := time.ParseInLocation("2006-01-02", day, time.Local); err == nil && date.Before(startOfLocalDay(time.Now())) {
+		if err := os.Chtimes(path, date.Add(12*time.Hour), date.Add(12*time.Hour)); err != nil {
+			t.Fatalf("set log time: %v", err)
+		}
+	}
 	return path
+}
+
+// A service that started long ago and has only now ended leaves a log with an
+// old date and recent lines. Those lines are not a week old and must be kept
+// until they are.
+func TestRetentionCountsFromTheLastLineNotTheStartDate(t *testing.T) {
+	m := newTestManager(t)
+	started := time.Now().AddDate(0, 0, -30).Format("2006-01-02")
+	path := writeNamedLog(t, m, "longlived", started, "written today\n")
+	set := func(days int) {
+		when := time.Now().AddDate(0, 0, -days)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(6)
+	m.archiveOldLogs(0)
+	assertZipContains(t, path+".zip", filepath.Base(path), "written today\n")
+	m.archiveOldLogs(0)
+	assertZipContains(t, path+".zip", filepath.Base(path), "written today\n")
+
+	if err := os.Remove(path + ".zip"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("written last week\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	set(8)
+	m.archiveOldLogs(0)
+	if fileSize(path) != 0 || fileSize(path+".zip") != 0 {
+		t.Fatal("a log whose last line is 8 days old should be gone")
+	}
+}
+
+func TestAnUnreadableOldArchiveIsKept(t *testing.T) {
+	m := newTestManager(t)
+	path := writeNamedLog(t, m, "svc", "2026-01-02", "x\n")
+	if err := os.Rename(path, path+".zip"); err != nil {
+		t.Fatal(err)
+	}
+	m.archiveOldLogs(0)
+	if fileSize(path+".zip") == 0 {
+		t.Fatal("an archive of unknown age was deleted")
+	}
 }
 
 // assertZipContains checks that zipPath is a readable zip with entryName.
